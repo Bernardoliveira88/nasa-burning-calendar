@@ -84,6 +84,10 @@ export interface ValidationData {
   }
 }
 
+import { demoApi } from './demo'
+
+const DEMO = import.meta.env.VITE_DEMO_MODE === 'true'
+
 async function json<T>(r: Response): Promise<T> {
   if (!r.ok) throw new Error((await r.json().catch(() => null))?.detail ?? r.statusText)
   return r.json()
@@ -96,22 +100,33 @@ const post = <T,>(path: string, body: unknown) =>
 const get = <T,>(path: string) => fetch(path).then((r) => json<T>(r))
 
 /** Version of the data on the server. It goes in the map URL: with the same version the browser uses its local copy, with another it downloads again. */
-const version = get<{ version: string }>('/api/version').then((v) => v.version, () => '')
+const version = DEMO ? Promise.resolve('demo') : get<{ version: string }>('/api/version').then((v) => v.version, () => '')
 
-export const api = {
-  regions: () => get<Region[]>('/api/regions'),
-  outlines: () => get<GeoJSON.FeatureCollection>('/api/regions/outlines'),
-  region: (id: string) => get<GeoJSON.Feature>(`/api/regions/${id}`),
-  regionAt: (lon: number, lat: number) => get<Region>(`/api/regions/at?lon=${lon}&lat=${lat}`),
-  calendar: (q: AreaQuery) => post<CalendarData>('/api/calendar', q),
-  grid: async (year: number | null, month: number | null): Promise<GridData> => {
-    const d = await get<Omit<GridData, 'cells'> & { cells: number[][] }>(`/api/grid?v=${await version}${year ? `&year=${year}` : ''}${month ? `&month=${month}` : ''}`)
-    return { ...d, cells: Float32Array.from(d.cells.flat()) }
-  },
-  validation: () => get<ValidationData>('/api/validation'),
-}
+export const api = DEMO
+  ? {
+      regions: demoApi.regions,
+      outlines: demoApi.outlines,
+      region: demoApi.region,
+      regionAt: demoApi.regionAt,
+      calendar: demoApi.calendar,
+      grid: demoApi.grid,
+      validation: demoApi.validation,
+    }
+  : {
+      regions: () => get<Region[]>('/api/regions'),
+      outlines: () => get<GeoJSON.FeatureCollection>('/api/regions/outlines'),
+      region: (id: string) => get<GeoJSON.Feature>(`/api/regions/${id}`),
+      regionAt: (lon: number, lat: number) => get<Region>(`/api/regions/at?lon=${lon}&lat=${lat}`),
+      calendar: (q: AreaQuery) => post<CalendarData>('/api/calendar', q),
+      grid: async (year: number | null, month: number | null): Promise<GridData> => {
+        const d = await get<Omit<GridData, 'cells'> & { cells: number[][] }>(`/api/grid?v=${await version}${year ? `&year=${year}` : ''}${month ? `&month=${month}` : ''}`)
+        return { ...d, cells: Float32Array.from(d.cells.flat()) }
+      },
+      validation: () => get<ValidationData>('/api/validation'),
+    }
 
 export async function download(path: string, body: unknown, filename: string) {
+  if (DEMO) return demoApi.downloadCsv(path, body, filename)
   const r = await fetch(path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

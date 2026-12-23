@@ -17,6 +17,11 @@ import { useRegionHover } from './useRegionHover'
 maplibregl.setWorkerUrl(maplibreWorkerUrl)
 
 const BASEMAP = 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json'
+const FALLBACK_STYLE: maplibregl.StyleSpecification = {
+  version: 8,
+  sources: {},
+  layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#0b0b0c' } }],
+}
 const EMPTY_FC: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] }
 
 /** Space reserved for what sits on top of the map (panel on the right, timeline at the bottom). */
@@ -83,9 +88,10 @@ export function MapPanel({ selection, layer, pinned, relief, onRegion, onDraw, o
 
   // ---- init ----
   useEffect(() => {
+    let cancelled = false
     const map = new maplibregl.Map({
       container: el.current!,
-      style: BASEMAP,
+      style: FALLBACK_STYLE,
       bounds: [[-74, -17], [-44, 5.5]],
       fitBoundsOptions: { padding: framing() },
       attributionControl: false, // the credits live in the timeline footer
@@ -97,45 +103,61 @@ export function MapPanel({ selection, layer, pinned, relief, onRegion, onDraw, o
     map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-left')
     mapRef.current = map
 
-    map.once('load', () => {
-      const symbols = map.getStyle().layers?.filter((l) => l.type === 'symbol') ?? []
+    const ensureLayers = () => {
+      if (cancelled || !map.getStyle()) return
+      const symbols = map.getStyle()?.layers?.filter((l) => l.type === 'symbol') ?? []
       const firstSymbol = symbols[0]?.id
       // keep only country and state names from the basemap; cities and rivers compete with the data
       for (const l of symbols) if (!/country|state/.test(l.id)) map.setLayoutProperty(l.id, 'visibility', 'none')
-      map.addSource('outlines', { type: 'geojson', data: EMPTY_FC })
-      map.addSource('cells', { type: 'canvas', canvas: cellCanvas, coordinates: CELL_COORDS, animate: false })
-      map.addSource('columns', { type: 'geojson', data: EMPTY_FC, maxzoom: 6, tolerance: 0 })
-      map.addSource('selection', { type: 'geojson', data: EMPTY_FC })
+      if (!map.getSource('outlines')) map.addSource('outlines', { type: 'geojson', data: EMPTY_FC })
+      if (!map.getSource('cells')) map.addSource('cells', { type: 'canvas', canvas: cellCanvas, coordinates: CELL_COORDS, animate: false })
+      if (!map.getSource('columns')) map.addSource('columns', { type: 'geojson', data: EMPTY_FC, maxzoom: 6, tolerance: 0 })
+      if (!map.getSource('selection')) map.addSource('selection', { type: 'geojson', data: EMPTY_FC })
 
-      map.addLayer({ id: 'cells', type: 'raster', source: 'cells', paint: { 'raster-fade-duration': 0 } }, firstSymbol)
-      map.addLayer({
+      if (!map.getLayer('cells')) map.addLayer({ id: 'cells', type: 'raster', source: 'cells', paint: { 'raster-fade-duration': 0 } }, firstSymbol)
+      if (!map.getLayer('columns')) map.addLayer({
         id: 'columns', type: 'fill-extrusion', source: 'columns', layout: { visibility: 'none' },
         paint: { 'fill-extrusion-color': ['get', 'c'], 'fill-extrusion-height': ['get', 'h'], 'fill-extrusion-opacity': 0.92 },
       }, firstSymbol)
-      map.addLayer({
+      if (!map.getLayer('states')) map.addLayer({
         id: 'states', type: 'line', source: 'outlines', filter: ['==', ['get', 'kind'], 'state'],
-        paint: { 'line-color': INK.hi, 'line-opacity': 0.12, 'line-width': 0.8 },
+        paint: { 'line-color': INK.hi, 'line-opacity': 0.24, 'line-width': 1 },
       }, firstSymbol)
-      map.addLayer({
+      if (!map.getLayer('biome')) map.addLayer({
         id: 'biome', type: 'line', source: 'outlines', filter: ['==', ['get', 'kind'], 'biome'],
-        paint: { 'line-color': INK.hi, 'line-opacity': 0.45, 'line-width': 1 },
+        paint: { 'line-color': INK.hi, 'line-opacity': 0.55, 'line-width': 1.2 },
       }, firstSymbol)
-      map.addLayer({ id: 'sel-line', type: 'line', source: 'selection', paint: { 'line-color': INK.hi, 'line-width': 1.5 } })
+      if (!map.getLayer('sel-line')) map.addLayer({ id: 'sel-line', type: 'line', source: 'selection', paint: { 'line-color': INK.hi, 'line-width': 1.8 } })
 
-      const draw = new TerraDraw({
-        adapter: new TerraDrawMapLibreGLAdapter({ map }),
-        modes: [new TerraDrawRectangleMode(), new TerraDrawPolygonMode(), new TerraDrawCircleMode()],
-      })
-      draw.start()
-      draw.setMode('static')
-      draw.on('finish', (id) => {
-        const f = draw.getSnapshot().find((x) => x.id === id)
-        draw.clear()
-        if (f) live.current.onDraw(f.geometry as GeoJSON.Geometry)
-      })
-      drawRef.current = draw
+      if (!drawRef.current) {
+        const draw = new TerraDraw({
+          adapter: new TerraDrawMapLibreGLAdapter({ map }),
+          modes: [new TerraDrawRectangleMode(), new TerraDrawPolygonMode(), new TerraDrawCircleMode()],
+        })
+        draw.start()
+        draw.setMode('static')
+        draw.on('finish', (id) => {
+          const f = draw.getSnapshot().find((x) => x.id === id)
+          draw.clear()
+          if (f) live.current.onDraw(f.geometry as GeoJSON.Geometry)
+        })
+        drawRef.current = draw
+      }
       setReady(true)
-    })
+    }
+
+    map.on('style.load', ensureLayers)
+
+    // Upgrade basemap asynchronously with Carto Dark Matter if reachable quickly
+    fetch(BASEMAP, { signal: AbortSignal.timeout(3500) })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((styleJson) => {
+        if (!cancelled && styleJson) {
+          setReady(false)
+          map.setStyle(styleJson)
+        }
+      })
+      .catch(() => {})
 
     map.on('click', async (e) => {
       if (live.current.tool !== 'select') return
@@ -159,7 +181,9 @@ export function MapPanel({ selection, layer, pinned, relief, onRegion, onDraw, o
       map.on('movestart', () => setHover(null))
     }
     return () => {
+      cancelled = true
       drawRef.current?.stop()
+      drawRef.current = null
       map.remove()
     }
   }, [cellCanvas])
